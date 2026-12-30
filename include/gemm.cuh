@@ -9,6 +9,7 @@
 #include "cutlass/arch/barrier.h"
 #include "cutlass/arch/reg_reconfig.h"
 #include "cute/arch/cluster_sm90.hpp"
+#include "cutlass/fast_math.h"
 
 using namespace cute;
 
@@ -47,44 +48,93 @@ __global__ __launch_bounds__(kNumMathThreads + kNumTmaThreads, 1) void gemm_impl
     CUTE_GRID_CONSTANT TmaC const tma_c) {
     extern __shared__ __align__(1024) char smem_buf[];
 
-    using SharedStorage_t = SharedStorage<half_t, half_t, half_t, SmemLayoutA, SmemLayoutB, SmemLayoutC>;
-    auto* smem = reinterpret_cast<SharedStorage_t *>(smem_buf);
-    auto& full_barriers = smem->full_barriers;
-    auto& empty_barriers = smem->empty_barriers;
 
-    constexpr int kStages = SharedStorage_t::kNumStages;
-
-    auto [M, N, K] = prob_shape;
     const uint32_t tid = threadIdx.x;
     const uint32_t warp_idx = __shfl_sync(0xffffffff, tid / 32, 0);
-
+   
     if (warp_idx == 0 and cute::elect_one_sync()) {
         cute::prefetch_tma_descriptor(tma_a.get_tma_descriptor());
         cute::prefetch_tma_descriptor(tma_b.get_tma_descriptor());
         cute::prefetch_tma_descriptor(tma_c.get_tma_descriptor());
     }
+
+    using SharedStorage_t = SharedStorage<half_t, half_t, half_t, SmemLayoutA, SmemLayoutB, SmemLayoutC>;
+    auto* smem = reinterpret_cast<SharedStorage_t*>(smem_buf);
+    auto& full_barriers = smem->full_barriers;
+    auto& empty_barriers = smem->empty_barriers;
+    
+    // (kTileM, kTileK, kNumStages)
+    Tensor sA = make_tensor(make_smem_ptr(smem->A.begin()), SmemLayoutA{});
+    Tensor sB = make_tensor(make_smem_ptr(smem->B.begin()), SmemLayoutB{});
+    Tensor sC = make_tensor(make_smem_ptr(smem->C.begin()), SmemLayoutC{});
+
+
+    constexpr int kNumStages = SharedStorage_t::kNumStages;
+    constexpr auto kTileM = size<0>(SmemLayoutC{});
+    constexpr auto kTileN = size<1>(SmemLayoutC{});
+    constexpr auto kTileK = size<1>(SmemLayoutA{});
+    
+
+    auto [M, N, K] = prob_shape;
+    const uint32_t num_tiles_m = cutlass::ceil_div(M, kTileM);
+    const uint32_t num_tiles_n = cutlass::ceil_div(N, kTileN);
+    const uint32_t num_tiles_k = cutlass::ceil_div(K, kTileK);
+    const uint32_t num_tiles = num_tiles_m * num_tiles_n;
+
+    Tensor mA = tma_a.get_tma_tensor(make_shape(M, K));
+    Tensor mB = tma_b.get_tma_tensor(make_shape(N, K));
+    Tensor mC = tma_c.get_tma_tensor(make_shape(M, N));
+
     __syncwarp();
 
     if (warp_idx == 1 and cute::elect_one_sync()) {
         #pragma unroll
-        for (int k = 0; k < kStages; ++k) {
+        for (int k = 0; k < kNumStages; ++k) {
             full_barriers->init(1);
             empty_barriers->init(128);
         }
         cutlass::arch::fence_barrier_init();
     }
-    
+
+    __syncthreads();
 
     if (tid < kNumTmaThreads) {
         cutlass::arch::warpgroup_reg_dealloc<40>();
-        if (warp_idx == 0 and cute::elect_one_sync()) {
-            
+        for (int tile_id = blockIdx.x; tile_id < num_tiles; tile_id += blockDim.x) {
+            int m = tile_id / num_tiles_n;
+            int n = tile_id % num_tiles_n;
+
+            // (kTileM, kTileK, ceil_div(K, kTileK))
+            Tensor gA = local_tile(mA, make_shape(kTileM, kTileK), make_coord(m, _));
+            Tensor gB = local_tile(mB, make_shape(kTileN, kTileK), make_coord(n, _));
+            auto [tAgA, tAsA] = 
+                tma_partition(tma_a, group_modes<0, 2>(sA), group_modes<0, 2>(gA));
+            auto [tBgA, tBsB] =
+                tma_partition(tma_b, group_modes<0, 2>(sB), group_modes<0, 2>(gB));
+
+            #pragma unroll
+            for (int k = 0; k < num_tiles_k; ++k) {
+                
+                
+            }
         }
         
     } else {
         cutlass::arch::warpgroup_reg_alloc<232>();
         const int slide_id = tid - kNumTmaThreads;
         auto thr_mma = tiled_mma.get_slice(slide_id);
+        for (int tile_id = blockIdx.x; tile_id < num_tiles; tile_id += blockDim.x) {
+            int m = tile_id / num_tiles_n;
+            int n = tile_id % num_tiles_n;
+
+            for (int k = 0; k < num_tiles_k; ++k) {
+                
+            }
+
+            Tensor gC = local_tile(mC, make_shape(kTileM, kTileN), make_coord(m, n));
+            
+
+        }
         
     }
 }
