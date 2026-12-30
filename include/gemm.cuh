@@ -13,12 +13,12 @@
 
 using namespace cute;
 
-#define PRINT(a) do { \
-    print(#a " = ");      \
-    print(a);             \
-    print("\n");            \
-} while (0)
-
+#define PRINT(a)                                                               \
+  do {                                                                         \
+    print(#a " = ");                                                           \
+    print(a);                                                                  \
+    print("\n");                                                               \
+  } while (0)
 
 template<class TA, class TB, class TC, 
          class SmemLayoutA, class SmemLayoutB, class SmemLayoutC>
@@ -28,6 +28,7 @@ struct SharedStorage {
     alignas(128) ArrayEngine<TA, cosize_v<SmemLayoutA>> A;
     alignas(128) ArrayEngine<TB, cosize_v<SmemLayoutB>> B;
     alignas(128) ArrayEngine<TC, cosize_v<SmemLayoutC>> C;
+
     using TransactionBarrier = cutlass::arch::ClusterTransactionBarrier;
     using Barrier = cutlass::arch::ClusterBarrier;
     alignas(8) TransactionBarrier full_barriers[kNumStages]; 
@@ -234,12 +235,10 @@ void gemm(const half_t * A, const half_t* B, half_t* C,
     dim3 gridDim(num_sm);
     dim3 clusterDim(1, 1, 1);
 
-    auto* kernel = 
-        &gemm_impl<decltype(prob_shape),
-                   decltype(tiled_mma),
-                   decltype(tmaA), decltype(tmaB), decltype(tmaC), 
-                   decltype(sA), decltype(sB), decltype(sC),
-                   kNumMathThreads, kNumTmaThreads>;
+    auto *kernel =
+        &gemm_impl<decltype(prob_shape), decltype(tiled_mma), decltype(tmaA),
+                   decltype(tmaB), decltype(tmaC), decltype(sA), decltype(sB),
+                   decltype(sC), kNumMathThreads, kNumTmaThreads>;
 
     int smem_bytes = sizeof(SharedStorage<half_t, half_t, half_t, decltype(sA), decltype(sB), decltype(sC)>);
     cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes);
