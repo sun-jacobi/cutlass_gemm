@@ -1,0 +1,4 @@
+bench
+*.ncu-rep
+*.nsys-rep
+third_party/cutlass/
