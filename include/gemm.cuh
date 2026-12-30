@@ -68,12 +68,12 @@ __global__ __launch_bounds__(kNumMathThreads + kNumTmaThreads, 1) void gemm_impl
     Tensor sB = make_tensor(make_smem_ptr(smem->B.begin()), SmemLayoutB{});
     Tensor sC = make_tensor(make_smem_ptr(smem->C.begin()), SmemLayoutC{});
 
-
     constexpr int kNumStages = SharedStorage_t::kNumStages;
     constexpr auto kTileM = size<0>(SmemLayoutC{});
     constexpr auto kTileN = size<1>(SmemLayoutC{});
     constexpr auto kTileK = size<1>(SmemLayoutA{});
-    
+
+    constexpr int kTMATransactionBytes = sizeof(half_t) * (kTileM + kTileN) * kTileK;
 
     auto [M, N, K] = prob_shape;
     const uint32_t num_tiles_m = cutlass::ceil_div(M, kTileM);
@@ -89,9 +89,9 @@ __global__ __launch_bounds__(kNumMathThreads + kNumTmaThreads, 1) void gemm_impl
 
     if (warp_idx == 1 and cute::elect_one_sync()) {
         #pragma unroll
-        for (int k = 0; k < kNumStages; ++k) {
-            full_barriers->init(1);
-            empty_barriers->init(128);
+        for (int stage = 0; stage < kNumStages; ++stage) {
+            full_barriers[stage].init(1);
+            empty_barriers[stage].init(128);
         }
         cutlass::arch::fence_barrier_init();
     }
@@ -100,50 +100,107 @@ __global__ __launch_bounds__(kNumMathThreads + kNumTmaThreads, 1) void gemm_impl
 
     if (tid < kNumTmaThreads) {
         cutlass::arch::warpgroup_reg_dealloc<40>();
-        for (int tile_id = blockIdx.x; tile_id < num_tiles; tile_id += blockDim.x) {
-            int m = tile_id / num_tiles_n;
-            int n = tile_id % num_tiles_n;
 
-            // (kTileM, kTileK, ceil_div(K, kTileK))
-            Tensor gA = local_tile(mA, make_shape(kTileM, kTileK), make_coord(m, _));
-            Tensor gB = local_tile(mB, make_shape(kTileN, kTileK), make_coord(n, _));
-            auto [tAgA, tAsA] = 
-                tma_partition(tma_a, group_modes<0, 2>(sA), group_modes<0, 2>(gA));
-            auto [tBgA, tBsB] =
-                tma_partition(tma_b, group_modes<0, 2>(sB), group_modes<0, 2>(gB));
+        if (warp_idx == 0 and cute::elect_one_sync()) {
+            int stage = 0;
+            int phase = 1;
 
-            #pragma unroll
-            for (int k = 0; k < num_tiles_k; ++k) {
-                
-                
+            for (int tile_id = blockIdx.x; tile_id < num_tiles; tile_id += gridDim.x) {
+                int m = tile_id / num_tiles_n;
+                int n = tile_id % num_tiles_n;
+
+                // (kTileM, kTileK, ceil_div(K, kTileK))
+                Tensor gA = local_tile(mA, make_shape(kTileM, kTileK), make_coord(m, _));
+                Tensor gB = local_tile(mB, make_shape(kTileN, kTileK), make_coord(n, _));
+
+                auto [tAgA, tAsA] = tma_partition(
+                    tma_a, group_modes<0, 2>(sA), group_modes<0, 2>(gA));
+                auto [tBgB, tBsB] = tma_partition(
+                    tma_b, group_modes<0, 2>(sB), group_modes<0, 2>(gB));
+
+                for (int k = 0; k < num_tiles_k; ++k) {
+                    empty_barriers[stage].wait(phase);
+
+                    full_barriers[stage].arrive_and_expect_tx(kTMATransactionBytes);
+                    copy(tma_a.with(reinterpret_cast<uint64_t&>(full_barriers[stage])), tAgA(_, k), tAsA(_, stage));
+                    copy(tma_b.with(reinterpret_cast<uint64_t&>(full_barriers[stage])), tBgB(_, k), tBsB(_, stage));
+
+                    stage += 1;
+                    if (stage == kNumStages) {
+                        stage = 0;
+                        phase ^= 1;
+                    }
+                }
             }
         }
-        
+
     } else {
         cutlass::arch::warpgroup_reg_alloc<232>();
-        const int slide_id = tid - kNumTmaThreads;
-        auto thr_mma = tiled_mma.get_slice(slide_id);
-        for (int tile_id = blockIdx.x; tile_id < num_tiles; tile_id += blockDim.x) {
+        auto thr_mma = tiled_mma.get_slice(tid - kNumTmaThreads);
+        Tensor tCsA = thr_mma.partition_A(sA);
+        Tensor tCsB = thr_mma.partition_B(sB);
+        Tensor tCsC = thr_mma.partition_C(sC);
+        Tensor tCrA = thr_mma.make_fragment_A(tCsA);
+        Tensor tCrB = thr_mma.make_fragment_B(tCsB);
+        Tensor tCrC = thr_mma.make_fragment_C(tCsC);
+
+        int stage = 0;
+        int phase = 0;
+
+        for (int tile_id = blockIdx.x; tile_id < num_tiles; tile_id += gridDim.x) {
             int m = tile_id / num_tiles_n;
             int n = tile_id % num_tiles_n;
 
+            if (tid == kNumTmaThreads) {
+                tma_store_wait<0>();
+            }
+            cutlass::arch::NamedBarrier::sync(kNumMathThreads, 0);
+
+            clear(tCrC);
             for (int k = 0; k < num_tiles_k; ++k) {
-                
+                full_barriers[stage].wait(phase);
+                warpgroup_fence_operand(tCrC);
+                cute::gemm(tiled_mma, tCrA(_, _, _, stage), tCrB(_, _, _, stage), tCrC);
+                warpgroup_commit_batch();
+                warpgroup_wait<0>();
+                warpgroup_fence_operand(tCrC);
+                empty_barriers[stage].arrive();
+
+                stage += 1;
+                if (stage == kNumStages) {
+                    stage = 0;
+                    phase ^= 1;
+                }
             }
 
             Tensor gC = local_tile(mC, make_shape(kTileM, kTileN), make_coord(m, n));
-            
+            auto tCrC_f16 = make_tensor_like<half_t>(tCrC);
+            // Register -> Shared Memory
+            copy(tCrC, tCrC_f16);
+            copy(tCrC_f16, tCsC);
+            tma_store_fence();
+            cutlass::arch::NamedBarrier::sync(kNumMathThreads, 0);
 
+            // Shared Memory -> Global Memory
+            if (tid == kNumTmaThreads) {
+                auto [tCgC_tma, tCsC_tma] = tma_partition(
+                  tma_c, group_modes<0, 2>(sC), group_modes<0, 2>(gC) 
+                );
+                copy(tma_c, tCsC_tma, tCgC_tma);
+                tma_store_arrive();
+            }
+        }
+
+        if (tid == kNumMathThreads) {
+            tma_store_wait<0>();
         }
         
     }
 }
 
-// A: (M, K)
-// B: (N, K)
-// C: (M, N)
-
-// TN (i.e. A and B are K-major)
+// A: (M, K), K-major
+// B: (N, K), K-major
+// C: (M, N), N-major
 void gemm(const half_t * A, const half_t* B, half_t* C,
                     int M, int N, int K) {       
     
@@ -159,7 +216,7 @@ void gemm(const half_t * A, const half_t* B, half_t* C,
     auto sB = tile_to_shape(GMMA::Layout_K_SW128_Atom<half_t>{}, make_shape(kTileN, kTileK, kNumStages));
     auto sC = tile_to_shape(GMMA::Layout_K_SW128_Atom<half_t>{}, make_shape(kTileM, kTileN));
     
-    TiledMMA tiled_mma = make_tiled_mma(SM90_64x128x16_F16F16F16_SS<GMMA::Major::K, GMMA::Major::K>{});
+    TiledMMA tiled_mma = make_tiled_mma(SM90_64x128x16_F32F16F16_SS<GMMA::Major::K, GMMA::Major::K>{});
 
     auto mA = make_tensor(A, make_shape(M, K), make_stride(K, Int<1>{}));
     auto mB = make_tensor(B, make_shape(N, K), make_stride(K, Int<1>{}));
