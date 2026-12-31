@@ -239,7 +239,6 @@ void gemm(const half_t * A, const half_t* B, half_t* C,
         &gemm_impl<decltype(prob_shape), decltype(tiled_mma), decltype(tmaA),
                    decltype(tmaB), decltype(tmaC), decltype(sA), decltype(sB),
                    decltype(sC), kNumMathThreads, kNumTmaThreads>;
-
     int smem_bytes = sizeof(SharedStorage<half_t, half_t, half_t, decltype(sA), decltype(sB), decltype(sC)>);
     cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes);
     cutlass::ClusterLaunchParams params {gridDim, blockDim, clusterDim, smem_bytes};
