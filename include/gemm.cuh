@@ -35,170 +35,182 @@ struct SharedStorage {
     alignas(8) Barrier empty_barriers[kNumStages];
 };
 
+template <class ProblemShape, class TiledMMA, class TmaA, class TmaB,
+          class TmaC, class SmemLayoutA, class SmemLayoutB, class SmemLayoutC,
+          class ClusterShape, int kNumMathThreads, int kNumTmaThreads>
+__global__
+__launch_bounds__(kNumMathThreads + kNumTmaThreads,
+                  1) void gemm_impl(ProblemShape prob_shape, TiledMMA tiled_mma,
+                                    CUTE_GRID_CONSTANT TmaA const tma_a,
+                                    CUTE_GRID_CONSTANT TmaB const tma_b,
+                                    CUTE_GRID_CONSTANT TmaC const tma_c) {
+  extern __shared__ __align__(1024) char smem_buf[];
 
-template<class ProblemShape,
-         class TiledMMA, 
-         class TmaA, class TmaB, class TmaC,
-         class SmemLayoutA, class SmemLayoutB, class SmemLayoutC,
-         int kNumMathThreads, int kNumTmaThreads>
-__global__ __launch_bounds__(kNumMathThreads + kNumTmaThreads, 1) void gemm_impl(
-    ProblemShape prob_shape,
-    TiledMMA tiled_mma,
-    CUTE_GRID_CONSTANT TmaA const tma_a,
-    CUTE_GRID_CONSTANT TmaB const tma_b,
-    CUTE_GRID_CONSTANT TmaC const tma_c) {
-    extern __shared__ __align__(1024) char smem_buf[];
+  const uint32_t tid = threadIdx.x;
+  const uint32_t warp_idx = __shfl_sync(0xffffffff, tid / 32, 0);
 
+  if (warp_idx == 0 and cute::elect_one_sync()) {
+    cute::prefetch_tma_descriptor(tma_a.get_tma_descriptor());
+    cute::prefetch_tma_descriptor(tma_b.get_tma_descriptor());
+    cute::prefetch_tma_descriptor(tma_c.get_tma_descriptor());
+  }
+  __syncwarp();
 
-    const uint32_t tid = threadIdx.x;
-    const uint32_t warp_idx = __shfl_sync(0xffffffff, tid / 32, 0);
-   
+  using SharedStorage_t = SharedStorage<half_t, half_t, half_t, SmemLayoutA,
+                                        SmemLayoutB, SmemLayoutC>;
+  auto *smem = reinterpret_cast<SharedStorage_t *>(smem_buf);
+  auto &full_barriers = smem->full_barriers;
+  auto &empty_barriers = smem->empty_barriers;
+
+  // (kTileM, kTileK, kNumStages)
+  Tensor sA = make_tensor(make_smem_ptr(smem->A.begin()), SmemLayoutA{});
+  Tensor sB = make_tensor(make_smem_ptr(smem->B.begin()), SmemLayoutB{});
+  Tensor sC = make_tensor(make_smem_ptr(smem->C.begin()), SmemLayoutC{});
+
+  constexpr int kNumStages = SharedStorage_t::kNumStages;
+  constexpr auto kTileM = size<0>(SmemLayoutC{});
+  constexpr auto kTileN = size<1>(SmemLayoutC{});
+  constexpr auto kTileK = size<1>(SmemLayoutA{});
+
+  constexpr int kTMATransactionBytes =
+      sizeof(half_t) * (kTileM + kTileN) * kTileK;
+
+  constexpr int kNumTMAMultiCast = size(ClusterShape{});
+  constexpr uint16_t kMCastMaskA = (1 << size<0>(ClusterShape{})) - 1;
+
+  auto [M, N, K] = prob_shape;
+  const uint32_t num_tiles_m = cutlass::ceil_div(M, kTileM);
+  const uint32_t num_tiles_n = cutlass::ceil_div(N, kTileN);
+  const uint32_t num_tiles_k = cutlass::ceil_div(K, kTileK);
+  const uint32_t num_tiles = num_tiles_m * num_tiles_n;
+
+  Tensor mA = tma_a.get_tma_tensor(make_shape(M, K));
+  Tensor mB = tma_b.get_tma_tensor(make_shape(N, K));
+  Tensor mC = tma_c.get_tma_tensor(make_shape(M, N));
+
+  auto cta_in_cluster = cute::block_id_in_cluster();
+
+  if (warp_idx == 1 and cute::elect_one_sync()) {
+#pragma unroll
+    for (int stage = 0; stage < kNumStages; ++stage) {
+      full_barriers[stage].init(1);
+      empty_barriers[stage].init(kNumTMAMultiCast * kNumMathThreads / 32);
+    }
+    cutlass::arch::fence_barrier_init();
+  }
+  cute::cluster_sync();
+
+  if (tid < kNumTmaThreads) {
+    cutlass::arch::warpgroup_reg_dealloc<40>();
+
     if (warp_idx == 0 and cute::elect_one_sync()) {
-        cute::prefetch_tma_descriptor(tma_a.get_tma_descriptor());
-        cute::prefetch_tma_descriptor(tma_b.get_tma_descriptor());
-        cute::prefetch_tma_descriptor(tma_c.get_tma_descriptor());
+      int stage = 0;
+      int phase = 1;
+
+      for (int tile_id = blockIdx.x; tile_id < num_tiles;
+           tile_id += gridDim.x) {
+        int m = tile_id / num_tiles_n;
+        int n = tile_id % num_tiles_n;
+
+        // (kTileM, kTileK, ceil_div(K, kTileK))
+        Tensor gA =
+            local_tile(mA, make_shape(kTileM, kTileK), make_coord(m, _));
+        Tensor gB =
+            local_tile(mB, make_shape(kTileN, kTileK), make_coord(n, _));
+
+        auto [tAgA, tAsA] = tma_partition(
+            tma_a, cta_in_cluster.x, make_layout(size<0>(ClusterShape{})),
+            group_modes<0, 2>(sA), group_modes<0, 2>(gA));
+        auto [tBgB, tBsB] =
+            tma_partition(tma_b, group_modes<0, 2>(sB), group_modes<0, 2>(gB));
+
+        for (int k = 0; k < num_tiles_k; ++k) {
+          empty_barriers[stage].wait(phase);
+
+          full_barriers[stage].arrive_and_expect_tx(kTMATransactionBytes);
+          copy(tma_a.with(reinterpret_cast<uint64_t &>(full_barriers[stage]),
+                          kMCastMaskA),
+               tAgA(_, k), tAsA(_, stage));
+          copy(tma_b.with(reinterpret_cast<uint64_t &>(full_barriers[stage])),
+               tBgB(_, k), tBsB(_, stage));
+
+          stage += 1;
+          if (stage == kNumStages) {
+            stage = 0;
+            phase ^= 1;
+          }
+        }
+      }
     }
 
-    using SharedStorage_t = SharedStorage<half_t, half_t, half_t, SmemLayoutA, SmemLayoutB, SmemLayoutC>;
-    auto* smem = reinterpret_cast<SharedStorage_t*>(smem_buf);
-    auto& full_barriers = smem->full_barriers;
-    auto& empty_barriers = smem->empty_barriers;
-    
-    // (kTileM, kTileK, kNumStages)
-    Tensor sA = make_tensor(make_smem_ptr(smem->A.begin()), SmemLayoutA{});
-    Tensor sB = make_tensor(make_smem_ptr(smem->B.begin()), SmemLayoutB{});
-    Tensor sC = make_tensor(make_smem_ptr(smem->C.begin()), SmemLayoutC{});
+  } else {
+    cutlass::arch::warpgroup_reg_alloc<232>();
+    auto thr_mma = tiled_mma.get_slice(tid - kNumTmaThreads);
+    Tensor tCsA = thr_mma.partition_A(sA);
+    Tensor tCsB = thr_mma.partition_B(sB);
+    Tensor tCsC = thr_mma.partition_C(sC);
+    Tensor tCrA = thr_mma.make_fragment_A(tCsA);
+    Tensor tCrB = thr_mma.make_fragment_B(tCsB);
+    Tensor tCrC = thr_mma.make_fragment_C(tCsC);
 
-    constexpr int kNumStages = SharedStorage_t::kNumStages;
-    constexpr auto kTileM = size<0>(SmemLayoutC{});
-    constexpr auto kTileN = size<1>(SmemLayoutC{});
-    constexpr auto kTileK = size<1>(SmemLayoutA{});
+    int stage = 0;
+    int phase = 0;
 
-    constexpr int kTMATransactionBytes = sizeof(half_t) * (kTileM + kTileN) * kTileK;
+    for (int tile_id = blockIdx.x; tile_id < num_tiles; tile_id += gridDim.x) {
+      int m = tile_id / num_tiles_n;
+      int n = tile_id % num_tiles_n;
 
-    auto [M, N, K] = prob_shape;
-    const uint32_t num_tiles_m = cutlass::ceil_div(M, kTileM);
-    const uint32_t num_tiles_n = cutlass::ceil_div(N, kTileN);
-    const uint32_t num_tiles_k = cutlass::ceil_div(K, kTileK);
-    const uint32_t num_tiles = num_tiles_m * num_tiles_n;
+      clear(tCrC);
+      for (int k = 0; k < num_tiles_k; ++k) {
+        full_barriers[stage].wait(phase);
+        warpgroup_fence_operand(tCrC);
+        cute::gemm(tiled_mma, tCrA(_, _, _, stage), tCrB(_, _, _, stage), tCrC);
+        warpgroup_commit_batch();
+        warpgroup_wait<0>();
+        warpgroup_fence_operand(tCrC);
 
-    Tensor mA = tma_a.get_tma_tensor(make_shape(M, K));
-    Tensor mB = tma_b.get_tma_tensor(make_shape(N, K));
-    Tensor mC = tma_c.get_tma_tensor(make_shape(M, N));
-
-    __syncwarp();
-
-    if (warp_idx == 1 and cute::elect_one_sync()) {
-        #pragma unroll
-        for (int stage = 0; stage < kNumStages; ++stage) {
-            full_barriers[stage].init(1);
-            empty_barriers[stage].init(kNumMathThreads);
+        if (cute::elect_one_sync()) {
+#pragma unroll
+          for (int peer = 0; peer < kNumTMAMultiCast; peer++) {
+            empty_barriers[stage].arrive(peer);
+          }
         }
-        cutlass::arch::fence_barrier_init();
+
+        stage += 1;
+        if (stage == kNumStages) {
+          stage = 0;
+          phase ^= 1;
+        }
+      }
+
+      Tensor gC = local_tile(mC, make_shape(kTileM, kTileN), make_coord(m, n));
+      auto tCrC_f16 = make_tensor_like<half_t>(tCrC);
+      // f32 -> f16
+      copy(tCrC, tCrC_f16);
+
+      if (tid == kNumTmaThreads) {
+        tma_store_wait<0>();
+      }
+      cutlass::arch::NamedBarrier::sync(kNumMathThreads, 0);
+
+      // Register -> Shared Memory
+      copy(tCrC_f16, tCsC);
+      tma_store_fence();
+      cutlass::arch::NamedBarrier::sync(kNumMathThreads, 0);
+
+      // Shared Memory -> Global Memory
+      if (tid == kNumTmaThreads) {
+        auto [tCgC_tma, tCsC_tma] =
+            tma_partition(tma_c, group_modes<0, 2>(sC), group_modes<0, 2>(gC));
+        copy(tma_c, tCsC_tma, tCgC_tma);
+        tma_store_arrive();
+      }
     }
 
-    __syncthreads();
-
-    if (tid < kNumTmaThreads) {
-        cutlass::arch::warpgroup_reg_dealloc<40>();
-
-        if (warp_idx == 0 and cute::elect_one_sync()) {
-            int stage = 0;
-            int phase = 1;
-
-            for (int tile_id = blockIdx.x; tile_id < num_tiles; tile_id += gridDim.x) {
-                int m = tile_id / num_tiles_n;
-                int n = tile_id % num_tiles_n;
-
-                // (kTileM, kTileK, ceil_div(K, kTileK))
-                Tensor gA = local_tile(mA, make_shape(kTileM, kTileK), make_coord(m, _));
-                Tensor gB = local_tile(mB, make_shape(kTileN, kTileK), make_coord(n, _));
-
-                auto [tAgA, tAsA] = tma_partition(
-                    tma_a, group_modes<0, 2>(sA), group_modes<0, 2>(gA));
-                auto [tBgB, tBsB] = tma_partition(
-                    tma_b, group_modes<0, 2>(sB), group_modes<0, 2>(gB));
-
-                for (int k = 0; k < num_tiles_k; ++k) {
-                    empty_barriers[stage].wait(phase);
-
-                    full_barriers[stage].arrive_and_expect_tx(kTMATransactionBytes);
-                    copy(tma_a.with(reinterpret_cast<uint64_t&>(full_barriers[stage])), tAgA(_, k), tAsA(_, stage));
-                    copy(tma_b.with(reinterpret_cast<uint64_t&>(full_barriers[stage])), tBgB(_, k), tBsB(_, stage));
-
-                    stage += 1;
-                    if (stage == kNumStages) {
-                        stage = 0;
-                        phase ^= 1;
-                    }
-                }
-            }
-        }
-
-    } else {
-        cutlass::arch::warpgroup_reg_alloc<232>();
-        auto thr_mma = tiled_mma.get_slice(tid - kNumTmaThreads);
-        Tensor tCsA = thr_mma.partition_A(sA);
-        Tensor tCsB = thr_mma.partition_B(sB);
-        Tensor tCsC = thr_mma.partition_C(sC);
-        Tensor tCrA = thr_mma.make_fragment_A(tCsA);
-        Tensor tCrB = thr_mma.make_fragment_B(tCsB);
-        Tensor tCrC = thr_mma.make_fragment_C(tCsC);
-
-        int stage = 0;
-        int phase = 0;
-
-        for (int tile_id = blockIdx.x; tile_id < num_tiles; tile_id += gridDim.x) {
-            int m = tile_id / num_tiles_n;
-            int n = tile_id % num_tiles_n;
-
-            clear(tCrC);
-            for (int k = 0; k < num_tiles_k; ++k) {
-                full_barriers[stage].wait(phase);
-                warpgroup_fence_operand(tCrC);
-                cute::gemm(tiled_mma, tCrA(_, _, _, stage), tCrB(_, _, _, stage), tCrC);
-                warpgroup_commit_batch();
-                warpgroup_wait<0>();
-                warpgroup_fence_operand(tCrC);
-                empty_barriers[stage].arrive();
-
-                stage += 1;
-                if (stage == kNumStages) {
-                    stage = 0;
-                    phase ^= 1;
-                }
-            }
-
-            Tensor gC = local_tile(mC, make_shape(kTileM, kTileN), make_coord(m, n));
-            auto tCrC_f16 = make_tensor_like<half_t>(tCrC);
-            // f32 -> f16
-            copy(tCrC, tCrC_f16);
-
-            if (tid == kNumTmaThreads) {
-              tma_store_wait<0>();
-            }
-            cutlass::arch::NamedBarrier::sync(kNumMathThreads, 0);
-
-            // Register -> Shared Memory
-            copy(tCrC_f16, tCsC);
-            tma_store_fence();
-            cutlass::arch::NamedBarrier::sync(kNumMathThreads, 0);
-
-            // Shared Memory -> Global Memory
-            if (tid == kNumTmaThreads) {
-                auto [tCgC_tma, tCsC_tma] = tma_partition(
-                  tma_c, group_modes<0, 2>(sC), group_modes<0, 2>(gC) 
-                );
-                copy(tma_c, tCsC_tma, tCgC_tma);
-                tma_store_arrive();
-            }
-        }
-
-        if (tid == kNumTmaThreads) {
-            tma_store_wait<0>();
-        }
-        
+    if (tid == kNumTmaThreads) {
+      tma_store_wait<0>();
     }
+  }
 }
 
 // A: (M, K), K-major
@@ -225,7 +237,10 @@ void gemm(const half_t * A, const half_t* B, half_t* C,
     auto mB = make_tensor(B, make_shape(N, K), make_stride(K, Int<1>{}));
     auto mC = make_tensor(C, make_shape(M, N), make_stride(N, Int<1>{}));
 
-    auto tmaA = make_tma_copy(SM90_TMA_LOAD{}, mA, sA(_, _, 0));
+    using ClusterShape = Shape<_2, _1, _1>;
+    auto tmaA =
+        make_tma_copy(SM90_TMA_LOAD_MULTICAST{}, mA, sA(_, _, 0),
+                      make_shape(kTileM, kTileK), size<0>(ClusterShape{}));
     auto tmaB = make_tma_copy(SM90_TMA_LOAD{}, mB, sB(_, _, 0));
     auto tmaC = make_tma_copy(SM90_TMA_STORE{}, mC, sC);
 
@@ -233,14 +248,16 @@ void gemm(const half_t * A, const half_t* B, half_t* C,
     cudaDeviceGetAttribute(&num_sm, cudaDevAttrMultiProcessorCount, 0);
 
     constexpr int num_thread = kNumMathThreads + kNumTmaThreads;
-    dim3 blockDim(num_thread);
+
+    dim3 clusterDim(get<0>(ClusterShape{}), get<1>(ClusterShape{}),
+                    get<2>(ClusterShape{}));
     dim3 gridDim(num_sm);
-    dim3 clusterDim(1, 1, 1);
+    dim3 blockDim(num_thread);
 
     auto *kernel =
         &gemm_impl<decltype(prob_shape), decltype(tiled_mma), decltype(tmaA),
                    decltype(tmaB), decltype(tmaC), decltype(sA), decltype(sB),
-                   decltype(sC), kNumMathThreads, kNumTmaThreads>;
+                   decltype(sC), ClusterShape, kNumMathThreads, kNumTmaThreads>;
     int smem_bytes = sizeof(SharedStorage<half_t, half_t, half_t, decltype(sA), decltype(sB), decltype(sC)>);
     cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes);
     cutlass::ClusterLaunchParams params {gridDim, blockDim, clusterDim, smem_bytes};

@@ -1,8 +1,9 @@
 NVCC := nvcc
+VARCH := compute_90a
 ARCH := sm_90a
 CUTLASS_INC := third_party/cutlass/include
 
-NVCC_FLAGS := -O3 -std=c++17 -arch=$(ARCH) \
+NVCC_FLAGS := -O3 -std=c++17 -gencode=arch=$(VARCH),code=$(ARCH) \
 	--expt-relaxed-constexpr --expt-extended-lambda -lineinfo \
 	-Iinclude -I$(CUTLASS_INC)
 
