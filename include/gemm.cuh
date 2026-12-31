@@ -152,11 +152,6 @@ __global__ __launch_bounds__(kNumMathThreads + kNumTmaThreads, 1) void gemm_impl
             int m = tile_id / num_tiles_n;
             int n = tile_id % num_tiles_n;
 
-            if (tid == kNumTmaThreads) {
-                tma_store_wait<0>();
-            }
-            cutlass::arch::NamedBarrier::sync(kNumMathThreads, 0);
-
             clear(tCrC);
             for (int k = 0; k < num_tiles_k; ++k) {
                 full_barriers[stage].wait(phase);
@@ -176,8 +171,15 @@ __global__ __launch_bounds__(kNumMathThreads + kNumTmaThreads, 1) void gemm_impl
 
             Tensor gC = local_tile(mC, make_shape(kTileM, kTileN), make_coord(m, n));
             auto tCrC_f16 = make_tensor_like<half_t>(tCrC);
-            // Register -> Shared Memory
+            // f32 -> f16
             copy(tCrC, tCrC_f16);
+
+            if (tid == kNumTmaThreads) {
+              tma_store_wait<0>();
+            }
+            cutlass::arch::NamedBarrier::sync(kNumMathThreads, 0);
+
+            // Register -> Shared Memory
             copy(tCrC_f16, tCsC);
             tma_store_fence();
             cutlass::arch::NamedBarrier::sync(kNumMathThreads, 0);
