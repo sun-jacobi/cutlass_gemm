@@ -100,6 +100,10 @@ __launch_bounds__(kNumMathThreads + kNumTmaThreads,
   }
   cute::cluster_sync();
 
+  const auto get_coord = [&](int tile_id) {
+    return make_tuple(tile_id / num_tiles_n, tile_id % num_tiles_n);
+  };
+
   if (tid < kNumTmaThreads) {
     cutlass::arch::warpgroup_reg_dealloc<40>();
 
@@ -109,8 +113,7 @@ __launch_bounds__(kNumMathThreads + kNumTmaThreads,
 
       for (int tile_id = blockIdx.x; tile_id < num_tiles;
            tile_id += gridDim.x) {
-        int m = tile_id / num_tiles_n;
-        int n = tile_id % num_tiles_n;
+        auto [m, n] = get_coord(tile_id);
 
         // (kTileM, kTileK, ceil_div(K, kTileK))
         Tensor gA =
@@ -157,8 +160,7 @@ __launch_bounds__(kNumMathThreads + kNumTmaThreads,
     int phase = 0;
 
     for (int tile_id = blockIdx.x; tile_id < num_tiles; tile_id += gridDim.x) {
-      int m = tile_id / num_tiles_n;
-      int n = tile_id % num_tiles_n;
+      auto [m, n] = get_coord(tile_id);
 
       clear(tCrC);
       for (int k = 0; k < num_tiles_k; ++k) {
