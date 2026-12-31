@@ -92,7 +92,7 @@ __global__ __launch_bounds__(kNumMathThreads + kNumTmaThreads, 1) void gemm_impl
         #pragma unroll
         for (int stage = 0; stage < kNumStages; ++stage) {
             full_barriers[stage].init(1);
-            empty_barriers[stage].init(128);
+            empty_barriers[stage].init(kNumMathThreads);
         }
         cutlass::arch::fence_barrier_init();
     }
@@ -192,7 +192,7 @@ __global__ __launch_bounds__(kNumMathThreads + kNumTmaThreads, 1) void gemm_impl
             }
         }
 
-        if (tid == kNumMathThreads) {
+        if (tid == kNumTmaThreads) {
             tma_store_wait<0>();
         }
         
@@ -206,18 +206,18 @@ void gemm(const half_t * A, const half_t* B, half_t* C,
                     int M, int N, int K) {       
     
     constexpr auto kNumStages = Int<3>{};
-    constexpr auto kTileM = Int<64>{};
+    constexpr auto kTileM = Int<128>{};
     constexpr auto kTileN = Int<128>{};
     constexpr auto kTileK = Int<64>{};
     constexpr int kNumTmaThreads = 128;
-    constexpr int kNumMathThreads = 128;
+    constexpr int kNumMathThreads = 128 * 2;
 
     auto prob_shape = make_shape(M, N, K);
     auto sA = tile_to_shape(GMMA::Layout_K_SW128_Atom<half_t>{}, make_shape(kTileM, kTileK, kNumStages));
     auto sB = tile_to_shape(GMMA::Layout_K_SW128_Atom<half_t>{}, make_shape(kTileN, kTileK, kNumStages));
     auto sC = tile_to_shape(GMMA::Layout_K_SW128_Atom<half_t>{}, make_shape(kTileM, kTileN));
     
-    TiledMMA tiled_mma = make_tiled_mma(SM90_64x128x16_F32F16F16_SS<GMMA::Major::K, GMMA::Major::K>{});
+    TiledMMA tiled_mma = make_tiled_mma(SM90_64x128x16_F32F16F16_SS<GMMA::Major::K, GMMA::Major::K>{}, Layout<Shape<_2, _1, _1>>{});
 
     auto mA = make_tensor(A, make_shape(M, K), make_stride(K, Int<1>{}));
     auto mB = make_tensor(B, make_shape(N, K), make_stride(K, Int<1>{}));

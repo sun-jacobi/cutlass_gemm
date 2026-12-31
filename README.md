@@ -1,1 +1,1 @@
-minimal kernel written in CuTe
+minimal gemm kernel written in CuTe
